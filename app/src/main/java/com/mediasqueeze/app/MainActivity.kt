@@ -271,7 +271,7 @@ class MainActivity : ComponentActivity() {
                     topBar = {
                         TopAppBar(title = {
                             Column {
-                                Text("轻压 Media Squeeze 2.5.0")
+                                Text("轻压 Media Squeeze 2.6.0")
                                 Text("简体中文版 · 本地处理 · 不上传云端", style = MaterialTheme.typography.labelSmall)
                             }
                         })
@@ -472,27 +472,151 @@ class MainActivity : ComponentActivity() {
                                             busy = true
                                             results = emptyList()
                                             lifecycleScope.launch {
+                                                var waitingForAuthorization = false
                                                 try {
                                                     val batch = selected.toList()
+                                                    val savedVideoResults = mutableListOf<CompressionOutcome>()
+                                                    var autoSaveFailed = 0
+
                                                     batch.forEachIndexed { index, item ->
                                                         processingMedia = item
                                                         status = "正在压缩 " + (index + 1) + "/" + batch.size + "：" + item.name
-                                                        val result = compressor.compress(
+                                                        var result = compressor.compress(
                                                             item,
                                                             photoQuality,
                                                             imageMaxEdge,
                                                             videoQuality,
                                                             videoMaxShortSide
                                                         )
+
+                                                        // Video exports are large: publish each successful MP4 immediately.
+                                                        // saveToGallery() verifies the MediaStore copy and deletes the cache file.
+                                                        if (result.error == null && item.mime.startsWith("video/")) {
+                                                            status = "视频压缩完成，正在立即保存并清理临时缓存：" + item.name
+                                                            try {
+                                                                val savedUri = compressor.saveToGallery(result)
+                                                                result = result.copy(
+                                                                    savedUri = savedUri,
+                                                                    tempFile = null,
+                                                                    note = "视频压缩成功后已立即保存到系统相册；原件将在本批次结束后统一申请替换。"
+                                                                )
+                                                                savedVideoResults.add(result)
+                                                            } catch (t: Throwable) {
+                                                                autoSaveFailed++
+                                                                result = result.copy(
+                                                                    note = "视频压缩成功，但立即保存失败：" + (t.message ?: "未知错误") +
+                                                                        "。压缩临时文件仍保留，可稍后重试保存。"
+                                                                )
+                                                            }
+                                                        }
+
                                                         results = results + result
                                                     }
+
                                                     processingMedia = null
-                                                    status = "压缩结束：成功 " +
-                                                        results.count { it.error == null } + " 个，失败 " +
-                                                        results.count { it.error != null } + " 个。可一键保存全部成功结果。"
+
+                                                    // A single Android system consent request is used for all saved videos.
+                                                    // The compressed files are already published and their temp files removed.
+                                                    if (savedVideoResults.isNotEmpty() && Build.VERSION.SDK_INT >= 30) {
+                                                        val deleteTargets = savedVideoResults.mapNotNull { saved ->
+                                                            compressor.mediaStoreUriForDelete(saved.source.uri)?.let { saved to it }
+                                                        }
+                                                        val deleteIds = deleteTargets.map { it.first.id }.toSet()
+                                                        val unsupported = savedVideoResults.filter { it.id !in deleteIds }
+                                                        pendingBatchSkippedCount = unsupported.size
+
+                                                        if (unsupported.isNotEmpty()) {
+                                                            results = results.map { current ->
+                                                                if (unsupported.any { it.id == current.id }) {
+                                                                    current.copy(
+                                                                        note = "视频压缩版已立即保存并清理缓存；此来源不支持系统批量删除，原视频已保留。可从“手机空间大户扫描”或“文件管理器”重新添加原视频后替换。"
+                                                                    )
+                                                                } else current
+                                                            }
+                                                        }
+
+                                                        if (deleteTargets.isNotEmpty()) {
+                                                            val deleteUris = deleteTargets.map { it.second }.distinct()
+                                                            val deleteRequest = MediaStore.createDeleteRequest(contentResolver, deleteUris)
+                                                            pendingBatchSystemDelete = deleteTargets.map { it.first }
+                                                            waitingForAuthorization = true
+                                                            status = buildString {
+                                                                append("本批次视频已逐个压缩并立即保存，临时缓存已清理。")
+                                                                append("现在请在系统窗口一次确认删除 ")
+                                                                append(deleteUris.size)
+                                                                append(" 个原视频。")
+                                                                if (unsupported.isNotEmpty()) {
+                                                                    append("另有 ")
+                                                                    append(unsupported.size)
+                                                                    append(" 个来源不支持批量删除，原件将保留。")
+                                                                }
+                                                                if (autoSaveFailed > 0) {
+                                                                    append(autoSaveFailed)
+                                                                    append(" 个视频自动保存失败，可稍后重试。")
+                                                                }
+                                                            }
+                                                            try {
+                                                                deleteAuthorizationLauncher.launch(
+                                                                    IntentSenderRequest.Builder(deleteRequest.intentSender).build()
+                                                                )
+                                                            } catch (launchError: Throwable) {
+                                                                pendingBatchSystemDelete = emptyList()
+                                                                pendingBatchSkippedCount = 0
+                                                                waitingForAuthorization = false
+                                                                throw launchError
+                                                            }
+                                                        } else {
+                                                            pendingBatchSkippedCount = 0
+                                                            status = "本批次 " + savedVideoResults.size +
+                                                                " 个视频均已立即保存并清理缓存，但系统无法批量删除这些来源的原视频，原件已安全保留。" +
+                                                                if (autoSaveFailed > 0) "另有 " + autoSaveFailed + " 个视频自动保存失败。" else ""
+                                                        }
+                                                    } else if (savedVideoResults.isNotEmpty()) {
+                                                        var replaced = 0
+                                                        savedVideoResults.forEach { saved ->
+                                                            val deleted = runCatching {
+                                                                compressor.deleteOriginal(saved.source.uri)
+                                                            }.getOrDefault(false)
+                                                            if (deleted) {
+                                                                val name = runCatching {
+                                                                    compressor.renameReplacement(saved)
+                                                                }.getOrNull()
+                                                                results = results.map { current ->
+                                                                    if (current.id == saved.id) current.copy(
+                                                                        originalDeleted = true,
+                                                                        note = if (name != null) {
+                                                                            "视频已立即保存、缓存已清理，原文件已删除。"
+                                                                        } else {
+                                                                            "原视频已删除；压缩版已保存，但自动改名失败。"
+                                                                        }
+                                                                    ) else current
+                                                                }
+                                                                replaced++
+                                                            } else {
+                                                                results = results.map { current ->
+                                                                    if (current.id == saved.id) current.copy(
+                                                                        note = "视频压缩版已立即保存并清理缓存；系统未允许删除原视频，原件仍保留。"
+                                                                    ) else current
+                                                                }
+                                                            }
+                                                        }
+                                                        status = "视频已立即保存并清理缓存；成功替换原件 " + replaced +
+                                                            "/" + savedVideoResults.size + " 个。"
+                                                    } else {
+                                                        status = "压缩结束：成功 " +
+                                                            results.count { it.error == null } + " 个，失败 " +
+                                                            results.count { it.error != null } + " 个。视频结果会在转码成功后立即保存；图片仍可一键批量保存。"
+                                                    }
+
+                                                    if (autoSaveFailed > 0 && savedVideoResults.isEmpty()) {
+                                                        status += " 视频自动保存失败 " + autoSaveFailed + " 个，请在结果中重试。"
+                                                    }
+                                                } catch (t: Throwable) {
+                                                    status = "批量压缩中断：" + (t.message ?: "未知错误") +
+                                                        "。已经保存的压缩文件和原文件均会保留，请检查结果列表。"
                                                 } finally {
                                                     processingMedia = null
-                                                    busy = false
+                                                    if (!waitingForAuthorization) busy = false
                                                 }
                                             }
                                         }
