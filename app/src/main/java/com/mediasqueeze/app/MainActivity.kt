@@ -143,7 +143,7 @@ class MainActivity : ComponentActivity() {
                             try {
                                 val message = if (activityResult.resultCode == Activity.RESULT_OK) {
                                     val replacementName = compressor.renameReplacement(target)
-                                    "替换成功：压缩版已保存为 " + replacementName + "，原文件已通过系统授权删除。"
+                                    "替换成功：压缩版已保存为 " + replacementName + "；原文件已删除（已通过系统授权）。"
                                 } else {
                                     "压缩版已安全保存，但系统删除授权未通过，原文件仍然保留。"
                                 }
@@ -608,8 +608,8 @@ class MainActivity : ComponentActivity() {
                         title = { Text("确认替换原文件？") },
                         text = {
                             Text(
-                                "软件会先把已经验证的压缩版保存到手机相册，然后尝试删除原文件。\n\n" +
-                                    "删除原文件后无法通过本软件撤销。若系统不允许删除，压缩版仍会保留，原文件不会被强制删除。"
+                                "软件会先把已经验证的压缩版保存到手机相册，再弹出安卓系统授权窗口。你确认后系统才会删除原文件。\n\n" +
+                                    "删除原文件后无法通过本软件撤销；如果取消授权，压缩版仍会保留，原文件不会被删除。"
                             )
                         },
                         confirmButton = {
