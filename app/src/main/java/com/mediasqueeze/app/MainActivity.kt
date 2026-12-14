@@ -54,6 +54,9 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 var selected by remember { mutableStateOf<List<PickedMedia>>(emptyList()) }
+                var pickerMode by remember { mutableIntStateOf(2) } // 0 = images, 1 = videos, 2 = both
+                var showBatchReplaceHelp by remember { mutableStateOf(false) }
+                var batchReplaceHelpMessage by remember { mutableStateOf("") }
                 var photoQuality by remember { mutableFloatStateOf(0.82f) }
                 var videoQuality by remember { mutableFloatStateOf(0.72f) }
                 var imageMaxEdge by remember { mutableIntStateOf(2560) }
@@ -274,7 +277,7 @@ class MainActivity : ComponentActivity() {
                     topBar = {
                         TopAppBar(title = {
                             Column {
-                                Text("轻压 Media Squeeze 2.6.0")
+                                Text("轻压 Media Squeeze 2.8.0")
                                 Text("简体中文版 · 本地处理 · 不上传云端", style = MaterialTheme.typography.labelSmall)
                             }
                         })
@@ -288,33 +291,63 @@ class MainActivity : ComponentActivity() {
                             Card {
                                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Text("批量选择", style = MaterialTheme.typography.titleLarge)
-                                    Text("可以在系统相册中一次勾选多张照片和多个视频（最多 100 项）。")
+                                    Text("先选择媒体类型，再一次勾选多项；最多 100 个。")
+                                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                                        listOf("仅图片", "仅视频", "图片+视频").forEachIndexed { index, label ->
+                                            SegmentedButton(
+                                                selected = pickerMode == index,
+                                                onClick = { pickerMode = index },
+                                                shape = SegmentedButtonDefaults.itemShape(index, 3),
+                                                enabled = !busy
+                                            ) { Text(label) }
+                                        }
+                                    }
                                     Button(
                                         onClick = {
-                                            photoPicker.launch(
-                                                PickVisualMediaRequest(
-                                                    ActivityResultContracts.PickVisualMedia.ImageAndVideo
-                                                )
-                                            )
+                                            val mediaType = when (pickerMode) {
+                                                0 -> ActivityResultContracts.PickVisualMedia.ImageOnly
+                                                1 -> ActivityResultContracts.PickVisualMedia.VideoOnly
+                                                else -> ActivityResultContracts.PickVisualMedia.ImageAndVideo
+                                            }
+                                            photoPicker.launch(PickVisualMediaRequest(mediaType))
                                         },
                                         modifier = Modifier.fillMaxWidth(),
                                         enabled = !busy
                                     ) {
                                         Icon(Icons.Default.Add, null)
                                         Spacer(Modifier.width(8.dp))
-                                        Text("从相册批量多选（最多 100 个）")
+                                        val typeLabel = when (pickerMode) {
+                                            0 -> "图片"
+                                            1 -> "视频"
+                                            else -> "图片和视频"
+                                        }
+                                        Text("从相册批量选择$typeLabel（最多 100 个）")
                                     }
                                     OutlinedButton(
-                                        onClick = { filePicker.launch(arrayOf("image/*", "video/*")) },
+                                        onClick = {
+                                            val mimeTypes = when (pickerMode) {
+                                                0 -> arrayOf("image/*")
+                                                1 -> arrayOf("video/*")
+                                                else -> arrayOf("image/*", "video/*")
+                                            }
+                                            filePicker.launch(mimeTypes)
+                                        },
                                         modifier = Modifier.fillMaxWidth(),
                                         enabled = !busy
                                     ) {
                                         Text("从文件管理器选择")
                                     }
                                     Text(
-                                        "已选择 " + selected.size + " 个文件",
+                                        "已选择 " + selected.size + " 个（图片 " +
+                                            selected.count { it.mime.startsWith("image/") } + " · 视频 " +
+                                            selected.count { it.mime.startsWith("video/") } + "）",
                                         color = MaterialTheme.colorScheme.primary,
                                         style = MaterialTheme.typography.titleMedium
+                                    )
+                                    Text(
+                                        "提示：系统相册多选返回的部分文件是只读链接，可以压缩和保存，但不能删除原件。需要批量替换时，优先从“手机空间大户扫描”或“文件管理器”添加原文件。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.secondary
                                     )
                                 }
                             }
