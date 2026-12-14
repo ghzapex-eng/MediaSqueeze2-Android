@@ -338,6 +338,26 @@ class MediaCompressor(private val context: Context) {
         }
     }
 
+    /**
+     * Remove abandoned compression files left by an interrupted/force-stopped previous session.
+     * Active files are kept; only old app-owned temporary exports are eligible.
+     */
+    suspend fun cleanupStaleTemporaryFiles(olderThanHours: Long = 6L): Int =
+        withContext(Dispatchers.IO) {
+            val cutoff = System.currentTimeMillis() - olderThanHours.coerceAtLeast(1L) * 60L * 60L * 1000L
+            val files = context.cacheDir.listFiles() ?: return@withContext 0
+            var deletedCount = 0
+            files.forEach { file ->
+                val appTemp = file.isFile &&
+                    file.name.endsWith(".tmp") &&
+                    (file.name.startsWith("msq_vid_") || file.name.startsWith("msq_img_"))
+                if (appTemp && file.lastModified() < cutoff && runCatching { file.delete() }.getOrDefault(false)) {
+                    deletedCount++
+                }
+            }
+            deletedCount
+        }
+
     suspend fun saveToGallery(outcome: CompressionOutcome): Uri = withContext(Dispatchers.IO) {
         if (outcome.savedUri != null) return@withContext outcome.savedUri
         val temp = outcome.tempFile ?: error("压缩临时文件不存在，请重新压缩")
