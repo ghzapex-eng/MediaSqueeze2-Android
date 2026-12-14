@@ -756,11 +756,19 @@ class MainActivity : ComponentActivity() {
                                             onClick = {
                                                 val batch = results.filter { it.error == null && !it.originalDeleted }
                                                 lifecycleScope.launch {
+                                                    if (batch.isEmpty()) {
+                                                        status = "本批次没有尚未替换原件的成功结果。"
+                                                        batchReplaceHelpMessage = status
+                                                        showBatchReplaceHelp = true
+                                                        return@launch
+                                                    }
+
                                                     busy = true
                                                     var waitingForAuthorization = false
                                                     var saveFailed = 0
                                                     val savedTargets = mutableListOf<CompressionOutcome>()
                                                     try {
+                                                        status = "正在准备批量替换，共 " + batch.size + " 个文件…"
                                                         batch.forEachIndexed { index, result ->
                                                             status = "正在准备批量替换 " + (index + 1) + "/" + batch.size + "：" + result.source.name
                                                             try {
@@ -790,7 +798,9 @@ class MainActivity : ComponentActivity() {
                                                         if (Build.VERSION.SDK_INT < 30) {
                                                             pendingBatchSkippedCount = 0
                                                             status = "压缩版已保存 " + savedTargets.size + " 个，另有保存失败 " +
-                                                                saveFailed + " 个。当前安卓版本不支持一次性批量删除，请逐项替换原文件。"
+                                                                saveFailed + " 个。此安卓版本不支持系统批量删除授权，原件暂时保留。"
+                                                            batchReplaceHelpMessage = status + " 请逐项打开结果并使用系统文件管理器处理原件。"
+                                                            showBatchReplaceHelp = true
                                                         } else {
                                                             val deleteTargets = savedTargets.mapNotNull { item ->
                                                                 compressor.mediaStoreUriForDelete(item.source.uri)?.let { item to it }
@@ -803,7 +813,7 @@ class MainActivity : ComponentActivity() {
                                                                 results = results.map { current ->
                                                                     if (unsupported.any { it.id == current.id }) {
                                                                         current.copy(
-                                                                            note = "压缩版已保存；此来源为只读或非媒体库 URI，安卓不允许纳入批量删除，原文件保留。可从“空间大户扫描”或“文件管理器”重新添加后批量替换。"
+                                                                            note = "压缩版已保存；系统相册多选返回的是只读媒体链接，安卓不允许删除原件。原件已保留。请通过“手机空间大户扫描”或“文件管理器”重新添加原文件后批量替换。"
                                                                         )
                                                                     } else current
                                                                 }
@@ -811,32 +821,33 @@ class MainActivity : ComponentActivity() {
 
                                                             if (deleteTargets.isEmpty()) {
                                                                 pendingBatchSkippedCount = 0
-                                                                status = "压缩版已保存 " + savedTargets.size + " 个，但没有可由安卓批量删除的原文件。" +
-                                                                    "相册选择器提供的只读文件会保留原件；请使用“空间大户扫描”或“文件管理器”添加原文件。" +
-                                                                    (if (saveFailed > 0) "另有 " + saveFailed + " 个文件保存失败。" else "")
+                                                                status = "压缩版已保存 " + savedTargets.size + " 个，但系统没有提供可批量删除的原文件链接。"
+                                                                batchReplaceHelpMessage =
+                                                                    "这批文件可以正常压缩和保存，但当前来源是系统相册选择器提供的只读链接，安卓不允许应用直接删除这些原件。\n\n请通过“手机空间大户扫描”添加文件，或点“从文件管理器选择”并从内部存储/DCIM/Camera 等目录选择原文件，再重新压缩并批量替换。原文件没有被删除。"
+                                                                showBatchReplaceHelp = true
                                                             } else {
                                                                 val uris = deleteTargets.map { it.second }.distinct()
-                                                                val request = MediaStore.createDeleteRequest(contentResolver, uris)
-                                                                pendingBatchSystemDelete = deleteTargets.map { it.first }
-                                                                waitingForAuthorization = true
-                                                                status = buildString {
-                                                                    append("压缩版已准备 ")
-                                                                    append(savedTargets.size)
-                                                                    append(" 个。即将弹出一次系统授权窗口，确认后批量删除 ")
-                                                                    append(uris.size)
-                                                                    append(" 个原文件。")
-                                                                    if (unsupported.isNotEmpty()) {
-                                                                        append("另有 ")
-                                                                        append(unsupported.size)
-                                                                        append(" 个原件暂不支持批量删除，将保留。")
-                                                                    }
-                                                                    if (saveFailed > 0) {
-                                                                        append("另有 ")
-                                                                        append(saveFailed)
-                                                                        append(" 个压缩文件保存失败。")
-                                                                    }
-                                                                }
                                                                 try {
+                                                                    val request = MediaStore.createDeleteRequest(contentResolver, uris)
+                                                                    pendingBatchSystemDelete = deleteTargets.map { it.first }
+                                                                    waitingForAuthorization = true
+                                                                    status = buildString {
+                                                                        append("压缩版已准备 ")
+                                                                        append(savedTargets.size)
+                                                                        append(" 个。现在请确认系统窗口，批量删除 ")
+                                                                        append(uris.size)
+                                                                        append(" 个原文件。")
+                                                                        if (unsupported.isNotEmpty()) {
+                                                                            append("另有 ")
+                                                                            append(unsupported.size)
+                                                                            append(" 个只读来源无法删除，原件将保留。")
+                                                                        }
+                                                                        if (saveFailed > 0) {
+                                                                            append("另有 ")
+                                                                            append(saveFailed)
+                                                                            append(" 个压缩文件保存失败。")
+                                                                        }
+                                                                    }
                                                                     deleteAuthorizationLauncher.launch(
                                                                         IntentSenderRequest.Builder(request.intentSender).build()
                                                                     )
@@ -844,24 +855,38 @@ class MainActivity : ComponentActivity() {
                                                                     pendingBatchSystemDelete = emptyList()
                                                                     pendingBatchSkippedCount = 0
                                                                     waitingForAuthorization = false
-                                                                    throw launchError
+                                                                    batchReplaceHelpMessage =
+                                                                        "系统没有成功打开批量删除授权窗口：" + (launchError.message ?: "未知错误") +
+                                                                            "。压缩版已保存，原文件仍然保留。"
+                                                                    showBatchReplaceHelp = true
+                                                                    status = batchReplaceHelpMessage
                                                                 }
                                                             }
                                                         }
                                                     } catch (t: Throwable) {
                                                         status = "批量替换发生错误：" + (t.message ?: "未知错误") +
                                                             "。已保存的压缩版仍保留，未确认授权的原文件不会删除。"
+                                                        batchReplaceHelpMessage = status
+                                                        showBatchReplaceHelp = true
                                                     } finally {
                                                         if (!waitingForAuthorization) busy = false
                                                     }
                                                 }
                                             },
-                                            enabled = results.any { it.error == null && !it.originalDeleted } && !busy,
+                                            enabled = results.any { it.error == null } && !busy,
                                             modifier = Modifier.fillMaxWidth()
                                         ) {
                                             val remaining = results.count { it.error == null && !it.originalDeleted }
-                                            Text(if (busy) "批量处理中…" else "批量替换成功文件（" + remaining + "）")
+                                            Text(
+                                                when {
+                                                    busy -> "正在处理批量替换…"
+                                                    remaining > 0 -> "批量替换成功文件（" + remaining + "）"
+                                                    else -> "本批次原件已全部替换"
+                                                }
+                                            )
                                         }
+                                        Text(status, style = MaterialTheme.typography.bodySmall)
+
                                         Text(
                                             "批量替换会先保存全部成功结果，再由安卓系统一次确认删除可处理的原件。相册选择器的只读来源可能无法批量删除，软件会保留原件并提示。",
                                             style = MaterialTheme.typography.bodySmall,
@@ -955,6 +980,17 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     }
+                }
+
+                if (showBatchReplaceHelp) {
+                    AlertDialog(
+                        onDismissRequest = { showBatchReplaceHelp = false },
+                        title = { Text("批量替换说明") },
+                        text = { Text(batchReplaceHelpMessage) },
+                        confirmButton = {
+                            TextButton(onClick = { showBatchReplaceHelp = false }) { Text("知道了") }
+                        }
+                    )
                 }
 
                 if (pendingReplace != null) {
