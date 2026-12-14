@@ -172,21 +172,37 @@ class MainActivity : ComponentActivity() {
                                             )
                                         } else item
                                     }
-                                    status = "批量替换完成：已删除 " + batchTargets.size + " 个原文件。" +
+                                    status = buildString {
+                                        append("批量替换完成：已删除 ")
+                                        append(batchTargets.size)
+                                        append(" 个原文件。")
                                         if (pendingBatchSkippedCount > 0) {
-                                            "另有 " + pendingBatchSkippedCount + " 个来源不支持批量删除，原文件已保留。"
-                                        } else ""
-                                    if (renameFailed > 0) status += "其中 " + renameFailed + " 个压缩文件未能自动改名。"
+                                            append("另有 ")
+                                            append(pendingBatchSkippedCount)
+                                            append(" 个来源不支持批量删除，原文件已保留。")
+                                        }
+                                        if (renameFailed > 0) {
+                                            append("其中 ")
+                                            append(renameFailed)
+                                            append(" 个压缩文件未能自动改名。")
+                                        }
+                                    }
                                 } else {
                                     results = results.map { item ->
                                         if (batchTargets.any { it.id == item.id }) {
                                             item.copy(note = "批量替换已取消：压缩版已保存，原文件仍保留。")
                                         } else item
                                     }
-                                    status = "你取消了系统授权，" + batchTargets.size + " 个原文件均未删除，压缩版仍已保存。" +
+                                    status = buildString {
+                                        append("你取消了系统授权，")
+                                        append(batchTargets.size)
+                                        append(" 个原文件均未删除，压缩版仍已保存。")
                                         if (pendingBatchSkippedCount > 0) {
-                                            "另有 " + pendingBatchSkippedCount + " 个文件来源不支持批量删除。"
-                                        } else ""
+                                            append("另有 ")
+                                            append(pendingBatchSkippedCount)
+                                            append(" 个文件来源不支持批量删除。")
+                                        }
+                                    }
                                 }
                                 pendingBatchSkippedCount = 0
                             } finally {
@@ -612,6 +628,7 @@ class MainActivity : ComponentActivity() {
                                                         }
 
                                                         if (Build.VERSION.SDK_INT < 30) {
+                                                            pendingBatchSkippedCount = 0
                                                             status = "压缩版已保存 " + savedTargets.size + " 个，另有保存失败 " +
                                                                 saveFailed + " 个。当前安卓版本不支持一次性批量删除，请逐项替换原文件。"
                                                         } else {
@@ -633,18 +650,32 @@ class MainActivity : ComponentActivity() {
                                                             }
 
                                                             if (deleteTargets.isEmpty()) {
+                                                                pendingBatchSkippedCount = 0
                                                                 status = "压缩版已保存 " + savedTargets.size + " 个，但没有可由安卓批量删除的原文件。" +
                                                                     "相册选择器提供的只读文件会保留原件；请使用“空间大户扫描”或“文件管理器”添加原文件。" +
-                                                                    if (saveFailed > 0) "另有 " + saveFailed + " 个文件保存失败。" else ""
+                                                                    (if (saveFailed > 0) "另有 " + saveFailed + " 个文件保存失败。" else "")
                                                             } else {
                                                                 val uris = deleteTargets.map { it.second }.distinct()
                                                                 val request = MediaStore.createDeleteRequest(contentResolver, uris)
                                                                 pendingBatchSystemDelete = deleteTargets.map { it.first }
                                                                 waitingForAuthorization = true
-                                                                status = "压缩版已准备 " + savedTargets.size + " 个。即将弹出一次系统授权窗口，确认后批量删除 " +
-                                                                    uris.size + " 个原文件。" +
-                                                                    if (unsupported.isNotEmpty()) "另有 " + unsupported.size + " 个原件暂不支持批量删除，将保留。" else "" +
-                                                                    if (saveFailed > 0) "另有 " + saveFailed + " 个压缩文件保存失败。" else ""
+                                                                status = buildString {
+                                                                    append("压缩版已准备 ")
+                                                                    append(savedTargets.size)
+                                                                    append(" 个。即将弹出一次系统授权窗口，确认后批量删除 ")
+                                                                    append(uris.size)
+                                                                    append(" 个原文件。")
+                                                                    if (unsupported.isNotEmpty()) {
+                                                                        append("另有 ")
+                                                                        append(unsupported.size)
+                                                                        append(" 个原件暂不支持批量删除，将保留。")
+                                                                    }
+                                                                    if (saveFailed > 0) {
+                                                                        append("另有 ")
+                                                                        append(saveFailed)
+                                                                        append(" 个压缩文件保存失败。")
+                                                                    }
+                                                                }
                                                                 try {
                                                                     deleteAuthorizationLauncher.launch(
                                                                         IntentSenderRequest.Builder(request.intentSender).build()
