@@ -193,6 +193,12 @@ class MainActivity : ComponentActivity() {
                                             append(" 个压缩文件未能自动改名。")
                                         }
                                     }
+                                    if (pendingBatchSkippedCount > 0) {
+                                        batchReplaceHelpMessage =
+                                            "系统已批量替换 " + batchTargets.size + " 个文件；另有 " +
+                                                pendingBatchSkippedCount + " 个文件来源为只读媒体链接，安卓不允许应用删除原件。压缩版已经保存，原件保持不变。请通过“手机空间大户扫描”或“文件管理器”重新添加这些原文件，再进行替换。"
+                                        showBatchReplaceHelp = true
+                                    }
                                 } else {
                                     results = results.map { item ->
                                         if (batchTargets.any { it.id == item.id }) {
@@ -606,6 +612,9 @@ class MainActivity : ComponentActivity() {
                                                             status = "本批次 " + savedVideoResults.size +
                                                                 " 个视频均已立即保存并清理缓存，但系统无法批量删除这些来源的原视频，原件已安全保留。" +
                                                                 if (autoSaveFailed > 0) "另有 " + autoSaveFailed + " 个视频自动保存失败。" else ""
+                                                            batchReplaceHelpMessage =
+                                                                "压缩版已保存并清理临时缓存，但系统相册多选提供的是只读媒体链接，安卓不允许应用直接删除原视频。原视频仍然保留。\n\n下次请通过“手机空间大户扫描”或“文件管理器”添加原视频，再进行压缩和批量替换。"
+                                                            showBatchReplaceHelp = true
                                                         }
                                                     } else if (savedVideoResults.isNotEmpty()) {
                                                         var replaced = 0
