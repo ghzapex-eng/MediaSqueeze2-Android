@@ -84,7 +84,7 @@ class MainActivity : ComponentActivity() {
                     status = "正在扫描手机媒体库，按文件大小排序…"
                     lifecycleScope.launch {
                         try {
-                            val scan = MediaScanner.scanLargest(this@MainActivity, 100)
+                            val scan = MediaScanner.scanLargest(this@MainActivity, 50)
                             largestItems = scan.items
                             largestChecked = scan.items.map { it.uri.toString() }.toSet()
                             scanCoverage = scan.accessDescription
