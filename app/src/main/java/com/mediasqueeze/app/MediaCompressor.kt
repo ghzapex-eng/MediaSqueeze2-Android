@@ -381,6 +381,35 @@ class MediaCompressor(private val context: Context) {
         }
     }
 
+    suspend fun deleteOriginal(uri: Uri): Boolean = withContext(Dispatchers.IO) {
+        if (DocumentsContract.isDocumentUri(context, uri)) {
+            DocumentsContract.deleteDocument(context.contentResolver, uri)
+        } else {
+            context.contentResolver.delete(uri, null, null) > 0
+        }
+    }
+
+    suspend fun renameReplacement(outcome: CompressionOutcome): String = withContext(Dispatchers.IO) {
+        val outputUri = outcome.savedUri ?: error("压缩版尚未保存到系统相册")
+        val extension = when (outcome.outputMime) {
+            "image/jpeg" -> ".jpg"
+            "image/webp" -> ".webp"
+            "video/mp4" -> ".mp4"
+            else -> ""
+        }
+        val originalBase = outcome.source.name.substringBeforeLast('.', outcome.source.name)
+            .replace(Regex("[\\\\/\\\\\\\\]"), "_")
+        val replacementName = originalBase + extension
+        val updated = context.contentResolver.update(
+            outputUri,
+            ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, replacementName) },
+            null,
+            null
+        )
+        check(updated > 0) { "压缩版已保存，但无法按原文件名更新相册文件名称" }
+        replacementName
+    }
+
     suspend fun replaceOriginal(outcome: CompressionOutcome): ReplaceOutcome {
         val outputUri = saveToGallery(outcome)
         return withContext(Dispatchers.IO) {
