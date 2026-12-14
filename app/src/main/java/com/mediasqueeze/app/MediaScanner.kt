@@ -11,11 +11,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 data class LargestMediaScan(
-    val items: List<PickedMedia>,
-    val accessDescription: String,
-    val imageCount: Int,
-    val videoCount: Int
-)
+    val images: List<PickedMedia>,
+    val videos: List<PickedMedia>,
+    val accessDescription: String
+) {
+    val items: List<PickedMedia> get() = videos + images
+    val imageCount: Int get() = images.size
+    val videoCount: Int get() = videos.size
+}
 
 object MediaScanner {
 
@@ -32,7 +35,7 @@ object MediaScanner {
         else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
 
-    suspend fun scanLargest(context: Context, limit: Int = 100): LargestMediaScan =
+    suspend fun scanLargest(context: Context, limitPerType: Int = 50): LargestMediaScan =
         withContext(Dispatchers.IO) {
             val imageFull = hasPermission(context, Manifest.permission.READ_MEDIA_IMAGES, 33) ||
                 (Build.VERSION.SDK_INT < 33 &&
@@ -49,28 +52,23 @@ object MediaScanner {
                 "没有照片或视频读取权限。请在系统弹窗中允许访问媒体。"
             }
 
-            val candidates = mutableListOf<PickedMedia>()
-            if (canReadImages) {
-                candidates += queryLargest(
+            val images = if (canReadImages) {
+                queryLargest(
                     context,
                     MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                     MediaStore.Images.Media._ID,
-                    limit
-                )
-            }
-            if (canReadVideos) {
-                candidates += queryLargest(
+                    limitPerType
+                ).sortedByDescending { it.bytes }.take(limitPerType)
+            } else emptyList()
+
+            val videos = if (canReadVideos) {
+                queryLargest(
                     context,
                     MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
                     MediaStore.Video.Media._ID,
-                    limit
-                )
-            }
-
-            val sorted = candidates
-                .distinctBy { it.uri }
-                .sortedByDescending { it.bytes }
-                .take(limit)
+                    limitPerType
+                ).sortedByDescending { it.bytes }.take(limitPerType)
+            } else emptyList()
 
             val accessDescription = when {
                 imageFull && videoFull -> "已获得照片和视频完整读取权限，扫描共享媒体库"
@@ -81,10 +79,9 @@ object MediaScanner {
             }
 
             LargestMediaScan(
-                items = sorted,
-                accessDescription = accessDescription,
-                imageCount = sorted.count { it.mime.startsWith("image/") },
-                videoCount = sorted.count { it.mime.startsWith("video/") }
+                images = images,
+                videos = videos,
+                accessDescription = accessDescription
             )
         }
 
