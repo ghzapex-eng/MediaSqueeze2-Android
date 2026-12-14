@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Looper
+import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -235,7 +236,22 @@ class MediaCompressor(private val context: Context) {
             maxShortSide,
             quality
         )
-        val temp = File(context.cacheDir, "msq_vid_" + UUID.randomUUID().toString() + ".mp4")
+        val tempDirectory = videoTemporaryDirectory()
+        val estimatedOutputBytes = estimateVideoOutputBytes(
+            targetBitrate,
+            metadata.durationMs
+        )
+        val availableBytes = StatFs(tempDirectory.absolutePath).availableBytes
+        val requiredBytes = estimatedOutputBytes * 2L + 128L * 1024L * 1024L
+        if (availableBytes < requiredBytes) {
+            error(
+                "存储空间不足，无法安全处理此视频。当前可用 " + human(availableBytes) +
+                    "，预计需要约 " + human(requiredBytes) +
+                    "（包含转码临时文件和保存到相册时的空间）。请先清理手机空间后重试。"
+            )
+        }
+
+        val temp = File(tempDirectory, "msq_vid_" + UUID.randomUUID().toString() + ".mp4")
         if (temp.exists()) temp.delete()
 
         return try {
@@ -272,6 +288,9 @@ class MediaCompressor(private val context: Context) {
 
             val transformer = Transformer.Builder(context)
                 .setLooper(Looper.getMainLooper())
+                // Large files and slow device encoders can pause between samples.
+                // Use a generous bounded timeout instead of failing on brief muxer stalls.
+                .setMaxDelayBetweenMuxerSamplesMs(30_000L)
                 .setVideoMimeType(MimeTypes.VIDEO_H264)
                 .setAudioMimeType(MimeTypes.AUDIO_AAC)
                 .setEncoderFactory(encoderFactory)
@@ -295,12 +314,7 @@ class MediaCompressor(private val context: Context) {
                             exportException: ExportException
                         ) {
                             if (continuation.isActive) {
-                                val detail = exportException.message
-                                    ?: exportException.cause?.message
-                                    ?: "Media3 编码器返回错误"
-                                continuation.resumeWith(
-                                    Result.failure(IllegalStateException(detail, exportException))
-                                )
+                                continuation.resumeWith(Result.failure(exportException))
                             }
                         }
                     }
@@ -345,23 +359,56 @@ class MediaCompressor(private val context: Context) {
     suspend fun cleanupStaleTemporaryFiles(olderThanHours: Long = 6L): Int =
         withContext(Dispatchers.IO) {
             val cutoff = System.currentTimeMillis() - olderThanHours.coerceAtLeast(1L) * 60L * 60L * 1000L
-            val files = context.cacheDir.listFiles() ?: return@withContext 0
+            val roots = listOfNotNull(
+                context.cacheDir,
+                context.externalCacheDir?.let { File(it, "MediaSqueeze") }
+            )
             var deletedCount = 0
-            files.forEach { file ->
-                val appTemp = file.isFile &&
-                    file.name.endsWith(".tmp") &&
-                    (file.name.startsWith("msq_vid_") || file.name.startsWith("msq_img_"))
-                if (appTemp && file.lastModified() < cutoff && runCatching { file.delete() }.getOrDefault(false)) {
-                    deletedCount++
+            roots.forEach { root ->
+                val files = root.listFiles() ?: emptyArray()
+                files.forEach { file ->
+                    val appTemp = file.isFile &&
+                        file.name.endsWith(".tmp") &&
+                        (file.name.startsWith("msq_vid_") || file.name.startsWith("msq_img_"))
+                    if (appTemp && file.lastModified() < cutoff &&
+                        runCatching { file.delete() }.getOrDefault(false)
+                    ) {
+                        deletedCount++
+                    }
                 }
             }
             deletedCount
         }
 
+    private fun videoTemporaryDirectory(): File {
+        val base = context.externalCacheDir ?: context.cacheDir
+        val directory = File(base, "MediaSqueeze")
+        check(directory.exists() || directory.mkdirs()) {
+            "无法创建视频临时目录，请检查手机存储空间或权限"
+        }
+        check(directory.canWrite()) { "视频临时目录不可写，请检查手机存储空间" }
+        return directory
+    }
+
+    private fun estimateVideoOutputBytes(targetBitrate: Int, durationMs: Long): Long {
+        val totalBitsPerSecond = targetBitrate.toLong() + 192_000L
+        val estimated = totalBitsPerSecond.toDouble() * durationMs.toDouble() / 8_000.0 * 1.25
+        return estimated.toLong().coerceAtLeast(64L * 1024L * 1024L)
+    }
+
     suspend fun saveToGallery(outcome: CompressionOutcome): Uri = withContext(Dispatchers.IO) {
         if (outcome.savedUri != null) return@withContext outcome.savedUri
         val temp = outcome.tempFile ?: error("压缩临时文件不存在，请重新压缩")
         check(temp.exists() && temp.length() > 0L) { "压缩临时文件已丢失，请重新压缩" }
+
+        if (outcome.outputMime.startsWith("video/")) {
+            val availableBytes = StatFs(Environment.getExternalStorageDirectory().absolutePath).availableBytes
+            val requiredBytes = temp.length() + 64L * 1024L * 1024L
+            check(availableBytes >= requiredBytes) {
+                "系统相册所在存储空间不足。当前可用 " + human(availableBytes) +
+                    "，至少需要 " + human(requiredBytes) + " 才能保存压缩视频。临时压缩结果仍保留，可清理空间后重试。"
+            }
+        }
 
         val collection = if (outcome.outputMime.startsWith("video/")) {
             MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -627,11 +674,48 @@ class MediaCompressor(private val context: Context) {
         )
 
         private fun readableError(t: Throwable): String {
+            var cursor: Throwable? = t
+            while (cursor != null) {
+                if (cursor is ExportException) {
+                    val detail = cursor.cause?.message?.take(100)
+                    val codec = cursor.codecInfo?.let { info ->
+                        listOfNotNull(info.name, info.configurationFormat).joinToString(" / ")
+                    }
+                    val codeHint = when (cursor.errorCode) {
+                        ExportException.ERROR_CODE_MUXING_FAILED ->
+                            "MP4封装写入失败（7001）。可能是剩余存储空间不足、设备封装器兼容性或源视频音视频轨道异常。"
+                        ExportException.ERROR_CODE_MUXING_TIMEOUT ->
+                            "MP4封装等待音视频样本超时（7002）。设备编码器处理过慢或转码管线暂时卡住。"
+                        ExportException.ERROR_CODE_MUXING_APPEND ->
+                            "音视频轨道格式不匹配（7003），源视频的轨道组合可能不受当前设备支持。"
+                        ExportException.ERROR_CODE_IO_UNSPECIFIED ->
+                            "视频文件读写失败（2000），请检查存储空间和原视频是否可正常读取。"
+                        ExportException.ERROR_CODE_IO_NO_PERMISSION ->
+                            "读取或写入文件时权限不足（2006），请重新选择文件并检查媒体访问权限。"
+                        ExportException.ERROR_CODE_ENCODER_INIT_FAILED ->
+                            "设备视频编码器初始化失败（4001），请降低分辨率或稍后重试。"
+                        ExportException.ERROR_CODE_ENCODING_FAILED ->
+                            "设备视频编码失败（4002），可能超出当前硬件编码器的处理能力。"
+                        ExportException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
+                            "源视频编码格式不受设备解码器支持（3003）。"
+                        ExportException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED ->
+                            "视频画面处理失败（5001），可能是超高分辨率或特殊画面格式导致。"
+                        else -> "视频转码失败（Media3代码 " + cursor.errorCode + "）。"
+                    }
+                    return buildString {
+                        append(codeHint)
+                        if (!codec.isNullOrBlank()) append(" 编解码器：").append(codec.take(140)).append("。")
+                        if (!detail.isNullOrBlank()) append(" 底层信息：").append(detail)
+                    }.take(500)
+                }
+                cursor = cursor.cause
+            }
+
             val raw = t.message ?: t.cause?.message ?: t.javaClass.simpleName
             return raw
                 .replace("java.lang.IllegalStateException:", "")
                 .replace("androidx.media3.transformer.ExportException:", "")
-                .take(260)
+                .take(350)
         }
     }
 }
