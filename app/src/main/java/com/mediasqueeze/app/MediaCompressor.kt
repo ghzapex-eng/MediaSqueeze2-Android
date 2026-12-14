@@ -47,7 +47,8 @@ data class CompressionOutcome(
     val compressedBytes: Long,
     val savedUri: Uri? = null,
     val error: String? = null,
-    val note: String? = null
+    val note: String? = null,
+    val originalDeleted: Boolean = false
 )
 
 data class ReplaceOutcome(
@@ -378,6 +379,24 @@ class MediaCompressor(private val context: Context) {
         } catch (t: Throwable) {
             runCatching { context.contentResolver.delete(outputUri, null, null) }
             throw t
+        }
+    }
+
+    fun mediaStoreUriForDelete(uri: Uri): Uri? {
+        if (Build.VERSION.SDK_INT < 29) return null
+
+        val mediaUri = when {
+            uri.authority == MediaStore.AUTHORITY -> uri
+            DocumentsContract.isDocumentUri(context, uri) -> runCatching {
+                MediaStore.getMediaUri(context, uri)
+            }.getOrNull()
+            else -> null
+        }
+
+        return mediaUri?.takeIf { candidate ->
+            candidate.authority == MediaStore.AUTHORITY &&
+                candidate.pathSegments.none { it.equals("picker", ignoreCase = true) } &&
+                candidate.lastPathSegment?.toLongOrNull() != null
         }
     }
 
