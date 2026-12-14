@@ -48,6 +48,9 @@ class MainActivity : ComponentActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { compressor.cleanupStaleTemporaryFiles() }
+        }
         setContent {
             MaterialTheme {
                 var selected by remember { mutableStateOf<List<PickedMedia>>(emptyList()) }
