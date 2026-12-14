@@ -74,7 +74,7 @@ class MediaCompressor(private val context: Context) {
         val verify = BitmapFactory.decodeFile(output.absolutePath)
         check(verify != null && verify.width > 0 && verify.height > 0) { "压缩结果验证失败" }
         verify.recycle()
-        "图片完成：${item.name} → ${output.name}；原始 ${human(item.bytes)}，结果 ${human(output.length())}"
+        return "图片完成：${item.name} → ${output.name}；原始 ${human(item.bytes)}，结果 ${human(output.length())}"
     }
 
     private suspend fun compressVideo(item: PickedMedia): String {
@@ -115,7 +115,7 @@ class MediaCompressor(private val context: Context) {
         } finally {
             retriever.release()
         }
-        "视频完成：${item.name}；原始 ${human(item.bytes)}，结果 ${human(output.length())}"
+        return "视频完成：${item.name}；原始 ${human(item.bytes)}，结果 ${human(output.length())}"
     }
 
     companion object {
