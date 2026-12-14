@@ -191,9 +191,13 @@ class MediaCompressor(private val context: Context) {
             temp.delete()
             throw t
         } finally {
-            if (finalBitmap != null && finalBitmap !== oriented && !finalBitmap.isRecycled) finalBitmap.recycle()
-            if (oriented != null && oriented !== decoded && oriented !== finalBitmap && !oriented.isRecycled) oriented.recycle()
-            if (decoded != null && decoded !== oriented && decoded !== finalBitmap && !decoded.isRecycled) decoded.recycle()
+            val bitmapsToRecycle = mutableSetOf<Bitmap>()
+            if (decoded != null) bitmapsToRecycle.add(decoded)
+            if (oriented != null) bitmapsToRecycle.add(oriented)
+            if (finalBitmap != null) bitmapsToRecycle.add(finalBitmap)
+            bitmapsToRecycle.forEach { bitmap ->
+                if (!bitmap.isRecycled) bitmap.recycle()
+            }
         }
     }
 
