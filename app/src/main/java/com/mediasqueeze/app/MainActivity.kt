@@ -6,6 +6,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -42,27 +43,48 @@ class MainActivity : ComponentActivity() {
                 var results by remember { mutableStateOf<List<CompressionOutcome>>(emptyList()) }
                 var pendingReplace by remember { mutableStateOf<CompressionOutcome?>(null) }
 
-                val picker = rememberLauncherForActivityResult(
-                    ActivityResultContracts.OpenMultipleDocuments()
-                ) { uris ->
+                fun addUris(uris: List<Uri>, source: String) {
                     val found = uris.mapNotNull { uri ->
                         runCatching {
                             contentResolver.takePersistableUriPermission(
                                 uri,
-                                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION
                             )
                         }
                         MediaCompressor.describe(this@MainActivity, uri)
                     }
+                    val beforeCount = selected.size
                     selected = (selected + found).distinctBy { it.uri }
-                    status = "已选择 " + selected.size + " 个文件"
+                    val addedCount = selected.size - beforeCount
+                    status = source + "：本次新增 " + addedCount + " 个，累计 " + selected.size + " 个文件"
                 }
+
+                // Native Android Photo Picker: supports selecting images and videos together.
+                val photoPicker = rememberLauncherForActivityResult(
+                    ActivityResultContracts.PickMultipleVisualMedia(100)
+                ) { uris ->
+                    addUris(uris, "相册多选")
+                }
+
+                // SAF picker remains available for folders/providers that expose files outside the gallery.
+                val filePicker = rememberLauncherForActivityResult(
+                    ActivityResultContracts.OpenMultipleDocuments()
+                ) { uris ->
+                    addUris(uris, "文件选择")
+                }
+
+                val unsavedCount = results.count { it.error == null && it.savedUri == null }
+                val savedCount = results.count { it.error == null && it.savedUri != null }
+                val successfulCount = results.count { it.error == null }
+                val failedCount = results.count { it.error != null }
+                val totalBefore = results.filter { it.error == null }.sumOf { it.beforeBytes }
+                val totalAfter = results.filter { it.error == null }.sumOf { it.compressedBytes }
 
                 Scaffold(
                     topBar = {
                         TopAppBar(title = {
                             Column {
-                                Text("轻压 Media Squeeze 2.1")
+                                Text("轻压 Media Squeeze 2.2")
                                 Text("简体中文版 · 本地处理 · 不上传云端", style = MaterialTheme.typography.labelSmall)
                             }
                         })
@@ -74,19 +96,36 @@ class MainActivity : ComponentActivity() {
                     ) {
                         item {
                             Card {
-                                Column(Modifier.padding(16.dp)) {
-                                    Text("批量压缩", style = MaterialTheme.typography.titleLarge)
-                                    Text("压缩结果可保存到系统相册；确认后也可删除原件。")
-                                    Spacer(Modifier.height(12.dp))
+                                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text("批量选择", style = MaterialTheme.typography.titleLarge)
+                                    Text("可以在系统相册中一次勾选多张照片和多个视频（最多 100 项）。")
                                     Button(
-                                        onClick = { picker.launch(arrayOf("image/*", "video/*")) },
+                                        onClick = {
+                                            photoPicker.launch(
+                                                PickVisualMediaRequest(
+                                                    ActivityResultContracts.PickVisualMedia.ImageAndVideo
+                                                )
+                                            )
+                                        },
                                         modifier = Modifier.fillMaxWidth(),
                                         enabled = !busy
                                     ) {
                                         Icon(Icons.Default.Add, null)
                                         Spacer(Modifier.width(8.dp))
-                                        Text("选择照片和视频")
+                                        Text("从相册批量多选（最多 100 个）")
                                     }
+                                    OutlinedButton(
+                                        onClick = { filePicker.launch(arrayOf("image/*", "video/*")) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        enabled = !busy
+                                    ) {
+                                        Text("从文件管理器选择")
+                                    }
+                                    Text(
+                                        "已选择 " + selected.size + " 个文件",
+                                        color = MaterialTheme.colorScheme.primary,
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
                                 }
                             }
                         }
@@ -140,8 +179,9 @@ class MainActivity : ComponentActivity() {
                                             results = emptyList()
                                             lifecycleScope.launch {
                                                 try {
-                                                    selected.forEachIndexed { index, item ->
-                                                        status = "正在压缩 " + (index + 1) + "/" + selected.size + "：" + item.name
+                                                    val batch = selected.toList()
+                                                    batch.forEachIndexed { index, item ->
+                                                        status = "正在压缩 " + (index + 1) + "/" + batch.size + "：" + item.name
                                                         val result = compressor.compress(
                                                             item,
                                                             photoQuality,
@@ -151,7 +191,9 @@ class MainActivity : ComponentActivity() {
                                                         )
                                                         results = results + result
                                                     }
-                                                    status = "处理完成。请在每个结果卡片中保存或替换原件。"
+                                                    status = "压缩结束：成功 " +
+                                                        results.count { it.error == null } + " 个，失败 " +
+                                                        results.count { it.error != null } + " 个。可一键保存全部成功结果。"
                                                 } finally {
                                                     busy = false
                                                 }
@@ -159,14 +201,14 @@ class MainActivity : ComponentActivity() {
                                         }
                                     },
                                     enabled = selected.isNotEmpty() && !busy
-                                ) { Text(if (busy) "处理中…" else "开始压缩") }
+                                ) { Text(if (busy) "处理中…" else "开始批量压缩") }
                             }
                         }
                         item {
                             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                             Text(status, style = MaterialTheme.typography.bodyMedium)
                         }
-                        items(selected) { item ->
+                        items(selected, key = { it.uri.toString() }) { item ->
                             ListItem(
                                 leadingContent = {
                                     Icon(
@@ -182,6 +224,65 @@ class MainActivity : ComponentActivity() {
                         }
                         if (results.isNotEmpty()) {
                             item { Text("压缩结果", style = MaterialTheme.typography.titleLarge) }
+                            item {
+                                Card {
+                                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text("本批次统计", style = MaterialTheme.typography.titleMedium)
+                                        Text("成功 " + successfulCount + " 个 · 失败 " + failedCount + " 个")
+                                        Text("已保存 " + savedCount + " 个 · 待保存 " + unsavedCount + " 个")
+                                        Text(
+                                            "压缩前 " + MediaCompressor.human(totalBefore) +
+                                                " → 压缩后 " + MediaCompressor.human(totalAfter)
+                                        )
+                                        Text(
+                                            "预计节省 " + MediaCompressor.human((totalBefore - totalAfter).coerceAtLeast(0L)),
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Button(
+                                            onClick = {
+                                                val batch = results.filter { it.error == null && it.savedUri == null }
+                                                lifecycleScope.launch {
+                                                    busy = true
+                                                    var saved = 0
+                                                    var failed = 0
+                                                    try {
+                                                        batch.forEachIndexed { index, result ->
+                                                            status = "正在批量保存 " + (index + 1) + "/" + batch.size + "：" + result.source.name
+                                                            try {
+                                                                val uri = compressor.saveToGallery(result)
+                                                                results = results.map {
+                                                                    if (it.id == result.id) {
+                                                                        it.copy(
+                                                                            savedUri = uri,
+                                                                            tempFile = null,
+                                                                            note = "已保存到系统相册"
+                                                                        )
+                                                                    } else it
+                                                                }
+                                                                saved++
+                                                            } catch (t: Throwable) {
+                                                                results = results.map {
+                                                                    if (it.id == result.id) it.copy(
+                                                                        note = "保存失败：" + (t.message ?: "未知错误")
+                                                                    ) else it
+                                                                }
+                                                                failed++
+                                                            }
+                                                        }
+                                                        status = "批量保存结束：成功 " + saved + " 个，失败 " + failed + " 个。失败项目仍保留压缩临时文件，可单独重试。"
+                                                    } finally {
+                                                        busy = false
+                                                    }
+                                                }
+                                            },
+                                            enabled = unsavedCount > 0 && !busy,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(if (busy) "批量处理中…" else "一键保存全部成功结果（" + unsavedCount + "）")
+                                        }
+                                    }
+                                }
+                            }
                             items(results, key = { it.id }) { result ->
                                 Card {
                                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -210,10 +311,11 @@ class MainActivity : ComponentActivity() {
                                                     }) { Text("打开压缩版") }
                                                     Button(
                                                         onClick = { pendingReplace = result },
-                                                        enabled = !busy
+                                                        enabled = !busy && result.note?.contains("原文件已删除") != true
                                                     ) { Text("替换原文件") }
                                                 }
                                             } else {
+                                                Text("尚未保存到手机相册", style = MaterialTheme.typography.bodySmall)
                                                 Button(
                                                     onClick = {
                                                         lifecycleScope.launch {
@@ -222,8 +324,11 @@ class MainActivity : ComponentActivity() {
                                                             try {
                                                                 val uri = compressor.saveToGallery(result)
                                                                 results = results.map {
-                                                                    if (it.id == result.id) it.copy(savedUri = uri, note = "已保存到系统相册")
-                                                                    else it
+                                                                    if (it.id == result.id) it.copy(
+                                                                        savedUri = uri,
+                                                                        tempFile = null,
+                                                                        note = "已保存到系统相册"
+                                                                    ) else it
                                                                 }
                                                                 status = "保存成功：" + result.outputName
                                                             } catch (t: Throwable) {
@@ -235,7 +340,7 @@ class MainActivity : ComponentActivity() {
                                                     },
                                                     enabled = !busy,
                                                     modifier = Modifier.fillMaxWidth()
-                                                ) { Text("保存到手机相册") }
+                                                ) { Text("单独保存此文件") }
                                                 Button(
                                                     onClick = { pendingReplace = result },
                                                     enabled = !busy,
@@ -250,7 +355,7 @@ class MainActivity : ComponentActivity() {
                         }
                         item {
                             Text(
-                                "安全规则：压缩文件先完成解码/播放信息验证，再保存到相册。替换原件时先确认压缩版已落盘，再尝试删除原件；删除失败会保留两份，不会冒险清空。",
+                                "提示：批量保存只会把成功且通过验证的压缩结果写入系统相册。每个文件单独处理，个别失败不会中断整批任务，也不会删除失败文件的原件。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.secondary
                             )
@@ -281,6 +386,7 @@ class MainActivity : ComponentActivity() {
                                             if (it.id == target.id) {
                                                 it.copy(
                                                     savedUri = replacement.outputUri,
+                                                    tempFile = null,
                                                     note = replacement.message
                                                 )
                                             } else it
