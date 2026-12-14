@@ -41,7 +41,62 @@ class MainActivity : ComponentActivity() {
                 var busy by remember { mutableStateOf(false) }
                 var status by remember { mutableStateOf("请选择照片或视频开始") }
                 var results by remember { mutableStateOf<List<CompressionOutcome>>(emptyList()) }
+                var largestItems by remember { mutableStateOf<List<PickedMedia>>(emptyList()) }
+                var largestChecked by remember { mutableStateOf<Set<String>>(emptySet()) }
+                var scanningLargest by remember { mutableStateOf(false) }
+                var scanCoverage by remember { mutableStateOf("尚未扫描") }
                 var pendingReplace by remember { mutableStateOf<CompressionOutcome?>(null) }
+
+                fun hasMediaPermission(permission: String): Boolean =
+                    checkSelfPermission(permission) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+                fun hasAnyMediaAccess(): Boolean = when {
+                    android.os.Build.VERSION.SDK_INT >= 34 ->
+                        hasMediaPermission(android.Manifest.permission.READ_MEDIA_IMAGES) ||
+                            hasMediaPermission(android.Manifest.permission.READ_MEDIA_VIDEO) ||
+                            hasMediaPermission(android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+                    android.os.Build.VERSION.SDK_INT >= 33 ->
+                        hasMediaPermission(android.Manifest.permission.READ_MEDIA_IMAGES) ||
+                            hasMediaPermission(android.Manifest.permission.READ_MEDIA_VIDEO)
+                    else -> hasMediaPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                }
+
+                fun runLargestScan() {
+                    scanningLargest = true
+                    status = "正在扫描手机媒体库，按文件大小排序…"
+                    lifecycleScope.launch {
+                        try {
+                            val scan = MediaScanner.scanLargest(this@MainActivity, 100)
+                            largestItems = scan.items
+                            largestChecked = scan.items.map { it.uri.toString() }.toSet()
+                            scanCoverage = scan.accessDescription
+                            status = "扫描完成：找到 " + scan.items.size + " 个最大文件（图片 " +
+                                scan.imageCount + " 个，视频 " + scan.videoCount + " 个）"
+                        } catch (t: Throwable) {
+                            status = "扫描失败：" + (t.message ?: "未知错误")
+                        } finally {
+                            scanningLargest = false
+                        }
+                    }
+                }
+
+                val scanPermissionLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.RequestMultiplePermissions()
+                ) { permissions ->
+                    if (hasAnyMediaAccess()) {
+                        runLargestScan()
+                    } else {
+                        status = "未获得媒体读取权限。请在系统弹窗中允许访问照片和视频，或到设置中修改权限。"
+                    }
+                }
+
+                fun requestLargestScan() {
+                    if (hasAnyMediaAccess()) {
+                        runLargestScan()
+                    } else {
+                        scanPermissionLauncher.launch(MediaScanner.permissionsToRequest())
+                    }
+                }
 
                 fun addUris(uris: List<Uri>, source: String) {
                     val found = uris.mapNotNull { uri ->
@@ -127,6 +182,97 @@ class MainActivity : ComponentActivity() {
                                         style = MaterialTheme.typography.titleMedium
                                     )
                                 }
+                            }
+                        }
+                        item {
+                            Card {
+                                Column(
+                                    Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text("手机空间大户扫描", style = MaterialTheme.typography.titleLarge)
+                                    Text("扫描照片和视频，按文件大小从大到小排序，只列出最占空间的前 100 个。")
+                                    Button(
+                                        onClick = { requestLargestScan() },
+                                        enabled = !busy && !scanningLargest,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(if (scanningLargest) "正在扫描…" else "扫描手机最大的 100 个文件")
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            scanPermissionLauncher.launch(MediaScanner.permissionsToRequest())
+                                        },
+                                        enabled = !busy && !scanningLargest,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) { Text("修改照片 / 视频访问权限") }
+                                    if (scanningLargest) LinearProgressIndicator(Modifier.fillMaxWidth())
+                                    Text(scanCoverage, style = MaterialTheme.typography.bodySmall)
+                                    if (largestItems.isNotEmpty()) {
+                                        Text(
+                                            "已勾选 " + largestChecked.size + " / " + largestItems.size + " 个",
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            OutlinedButton(
+                                                onClick = { largestChecked = largestItems.map { it.uri.toString() }.toSet() },
+                                                enabled = !busy
+                                            ) { Text("全选") }
+                                            OutlinedButton(
+                                                onClick = { largestChecked = emptySet() },
+                                                enabled = !busy
+                                            ) { Text("取消全选") }
+                                        }
+                                        Button(
+                                            onClick = {
+                                                val chosen = largestItems.filter { it.uri.toString() in largestChecked }
+                                                val oldCount = selected.size
+                                                selected = (selected + chosen).distinctBy { it.uri }
+                                                val added = selected.size - oldCount
+                                                status = "已将 " + added + " 个大文件加入压缩列表；当前待压缩 " + selected.size + " 个"
+                                            },
+                                            enabled = largestChecked.isNotEmpty() && !busy,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text("加入压缩列表（" + largestChecked.size + "）")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (largestItems.isNotEmpty()) {
+                            item {
+                                Text("最大文件 TOP 100", style = MaterialTheme.typography.titleLarge)
+                            }
+                            items(largestItems, key = { "largest_" + it.uri.toString() }) { media ->
+                                ListItem(
+                                    leadingContent = {
+                                        Checkbox(
+                                            checked = media.uri.toString() in largestChecked,
+                                            onCheckedChange = { checked ->
+                                                largestChecked = if (checked) {
+                                                    largestChecked + media.uri.toString()
+                                                } else {
+                                                    largestChecked - media.uri.toString()
+                                                }
+                                            },
+                                            enabled = !busy
+                                        )
+                                    },
+                                    headlineContent = { Text(media.name, maxLines = 1) },
+                                    supportingContent = {
+                                        Text(
+                                            MediaCompressor.human(media.bytes) + " · " +
+                                                if (media.mime.startsWith("video/")) "视频" else "图片"
+                                        )
+                                    },
+                                    trailingContent = {
+                                        Icon(
+                                            if (media.mime.startsWith("video/")) Icons.Default.VideoLibrary else Icons.Default.Image,
+                                            contentDescription = null
+                                        )
+                                    }
+                                )
                             }
                         }
                         item {
