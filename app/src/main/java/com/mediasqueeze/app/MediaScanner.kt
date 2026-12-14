@@ -104,9 +104,9 @@ object MediaScanner {
         context.contentResolver.query(
             collection,
             projection,
-            "\${MediaStore.MediaColumns.SIZE} > 0",
+            MediaStore.MediaColumns.SIZE + " > 0",
             null,
-            "\${MediaStore.MediaColumns.SIZE} DESC"
+            MediaStore.MediaColumns.SIZE + " DESC"
         )?.use { cursor ->
             val idIndex = cursor.getColumnIndexOrThrow(idColumn)
             val nameIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
