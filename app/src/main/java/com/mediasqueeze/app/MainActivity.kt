@@ -1,14 +1,23 @@
 package com.mediasqueeze.app
 
+import android.app.Activity
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
+import android.util.Size
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -18,10 +27,17 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class PickedMedia(val uri: Uri, val name: String, val mime: String, val bytes: Long)
 
@@ -46,6 +62,8 @@ class MainActivity : ComponentActivity() {
                 var scanningLargest by remember { mutableStateOf(false) }
                 var scanCoverage by remember { mutableStateOf("尚未扫描") }
                 var pendingReplace by remember { mutableStateOf<CompressionOutcome?>(null) }
+                var pendingSystemDelete by remember { mutableStateOf<CompressionOutcome?>(null) }
+                var processingMedia by remember { mutableStateOf<PickedMedia?>(null) }
 
                 fun hasMediaPermission(permission: String): Boolean =
                     checkSelfPermission(permission) == android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -115,6 +133,39 @@ class MainActivity : ComponentActivity() {
                 }
 
                 // Native Android Photo Picker: supports selecting images and videos together.
+                val deleteAuthorizationLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.StartIntentSenderForResult()
+                ) { activityResult ->
+                    val target = pendingSystemDelete
+                    pendingSystemDelete = null
+                    if (target != null) {
+                        lifecycleScope.launch {
+                            try {
+                                val message = if (activityResult.resultCode == Activity.RESULT_OK) {
+                                    val replacementName = compressor.renameReplacement(target)
+                                    "替换成功：压缩版已保存为 " + replacementName + "，原文件已通过系统授权删除。"
+                                } else {
+                                    "压缩版已安全保存，但系统删除授权未通过，原文件仍然保留。"
+                                }
+                                results = results.map {
+                                    if (it.id == target.id) it.copy(note = message) else it
+                                }
+                                status = message
+                            } catch (t: Throwable) {
+                                val message = "压缩版已保存，但更新替换文件名称失败：" + (t.message ?: "未知错误")
+                                results = results.map {
+                                    if (it.id == target.id) it.copy(note = message) else it
+                                }
+                                status = message
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    } else {
+                        busy = false
+                    }
+                }
+
                 val photoPicker = rememberLauncherForActivityResult(
                     ActivityResultContracts.PickMultipleVisualMedia(100)
                 ) { uris ->
@@ -139,7 +190,7 @@ class MainActivity : ComponentActivity() {
                     topBar = {
                         TopAppBar(title = {
                             Column {
-                                Text("轻压 Media Squeeze 2.2")
+                                Text("轻压 Media Squeeze 2.4.0")
                                 Text("简体中文版 · 本地处理 · 不上传云端", style = MaterialTheme.typography.labelSmall)
                             }
                         })
@@ -191,13 +242,13 @@ class MainActivity : ComponentActivity() {
                                     verticalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     Text("手机空间大户扫描", style = MaterialTheme.typography.titleLarge)
-                                    Text("扫描照片和视频，按文件大小从大到小排序，只列出最占空间的前 100 个。")
+                                    Text("分别扫描：最大 50 个视频 + 最大 50 张图片。两类分开展示，方便查找，可勾选后加入压缩列表。")
                                     Button(
                                         onClick = { requestLargestScan() },
                                         enabled = !busy && !scanningLargest,
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Text(if (scanningLargest) "正在扫描…" else "扫描手机最大的 100 个文件")
+                                        Text(if (scanningLargest) "正在扫描…" else "扫描最大 50 个视频 + 50 张图片")
                                     }
                                     OutlinedButton(
                                         onClick = {
@@ -242,37 +293,53 @@ class MainActivity : ComponentActivity() {
                         }
                         if (largestItems.isNotEmpty()) {
                             item {
-                                Text("最大文件 TOP 100", style = MaterialTheme.typography.titleLarge)
+                                Text("扫描结果（分类显示）", style = MaterialTheme.typography.titleLarge)
                             }
-                            items(largestItems, key = { "largest_" + it.uri.toString() }) { media ->
-                                ListItem(
-                                    leadingContent = {
-                                        Checkbox(
-                                            checked = media.uri.toString() in largestChecked,
-                                            onCheckedChange = { checked ->
-                                                largestChecked = if (checked) {
-                                                    largestChecked + media.uri.toString()
-                                                } else {
-                                                    largestChecked - media.uri.toString()
-                                                }
-                                            },
-                                            enabled = !busy
-                                        )
-                                    },
-                                    headlineContent = { Text(media.name, maxLines = 1) },
-                                    supportingContent = {
-                                        Text(
-                                            MediaCompressor.human(media.bytes) + " · " +
-                                                if (media.mime.startsWith("video/")) "视频" else "图片"
-                                        )
-                                    },
-                                    trailingContent = {
-                                        Icon(
-                                            if (media.mime.startsWith("video/")) Icons.Default.VideoLibrary else Icons.Default.Image,
-                                            contentDescription = null
-                                        )
-                                    }
-                                )
+                            val largestVideos = largestItems.filter { it.mime.startsWith("video/") }
+                            val largestImages = largestItems.filter { it.mime.startsWith("image/") }
+                            if (largestVideos.isNotEmpty()) {
+                                item {
+                                    Text("🎬 最大 50 个视频（按体积排序）", style = MaterialTheme.typography.titleMedium)
+                                }
+                                items(largestVideos, key = { "largest_video_" + it.uri.toString() }) { media ->
+                                    ListItem(
+                                        leadingContent = {
+                                            Checkbox(
+                                                checked = media.uri.toString() in largestChecked,
+                                                onCheckedChange = { checked ->
+                                                    largestChecked = if (checked) largestChecked + media.uri.toString()
+                                                    else largestChecked - media.uri.toString()
+                                                },
+                                                enabled = !busy
+                                            )
+                                        },
+                                        headlineContent = { Text(media.name, maxLines = 1) },
+                                        supportingContent = { Text(MediaCompressor.human(media.bytes) + " · 视频") },
+                                        trailingContent = { MediaThumbnail(media, Modifier.size(76.dp)) }
+                                    )
+                                }
+                            }
+                            if (largestImages.isNotEmpty()) {
+                                item {
+                                    Text("🖼️ 最大 50 张图片（按体积排序）", style = MaterialTheme.typography.titleMedium)
+                                }
+                                items(largestImages, key = { "largest_image_" + it.uri.toString() }) { media ->
+                                    ListItem(
+                                        leadingContent = {
+                                            Checkbox(
+                                                checked = media.uri.toString() in largestChecked,
+                                                onCheckedChange = { checked ->
+                                                    largestChecked = if (checked) largestChecked + media.uri.toString()
+                                                    else largestChecked - media.uri.toString()
+                                                },
+                                                enabled = !busy
+                                            )
+                                        },
+                                        headlineContent = { Text(media.name, maxLines = 1) },
+                                        supportingContent = { Text(MediaCompressor.human(media.bytes) + " · 图片") },
+                                        trailingContent = { MediaThumbnail(media, Modifier.size(76.dp)) }
+                                    )
+                                }
                             }
                         }
                         item {
@@ -327,6 +394,7 @@ class MainActivity : ComponentActivity() {
                                                 try {
                                                     val batch = selected.toList()
                                                     batch.forEachIndexed { index, item ->
+                                                        processingMedia = item
                                                         status = "正在压缩 " + (index + 1) + "/" + batch.size + "：" + item.name
                                                         val result = compressor.compress(
                                                             item,
@@ -337,10 +405,12 @@ class MainActivity : ComponentActivity() {
                                                         )
                                                         results = results + result
                                                     }
+                                                    processingMedia = null
                                                     status = "压缩结束：成功 " +
                                                         results.count { it.error == null } + " 个，失败 " +
                                                         results.count { it.error != null } + " 个。可一键保存全部成功结果。"
                                                 } finally {
+                                                    processingMedia = null
                                                     busy = false
                                                 }
                                             }
@@ -354,14 +424,29 @@ class MainActivity : ComponentActivity() {
                             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                             Text(status, style = MaterialTheme.typography.bodyMedium)
                         }
+                        if (processingMedia != null) {
+                            item {
+                                Card {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(12.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        MediaThumbnail(processingMedia!!, Modifier.size(92.dp))
+                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
+                                            Text("当前正在压缩", style = MaterialTheme.typography.labelLarge)
+                                            Text(processingMedia!!.name, style = MaterialTheme.typography.bodyMedium, maxLines = 2)
+                                            Text(
+                                                if (processingMedia!!.mime.startsWith("video/")) "视频" else "图片",
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         items(selected, key = { it.uri.toString() }) { item ->
                             ListItem(
-                                leadingContent = {
-                                    Icon(
-                                        if (item.mime.startsWith("video")) Icons.Default.VideoLibrary else Icons.Default.Image,
-                                        null
-                                    )
-                                },
+                                leadingContent = { MediaThumbnail(item, Modifier.size(72.dp)) },
                                 headlineContent = { Text(item.name, maxLines = 1) },
                                 supportingContent = {
                                     Text(item.mime + " · " + MediaCompressor.human(item.bytes))
@@ -432,7 +517,14 @@ class MainActivity : ComponentActivity() {
                             items(results, key = { it.id }) { result ->
                                 Card {
                                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text(result.source.name, style = MaterialTheme.typography.titleMedium)
+                                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                            MediaThumbnail(result.source, Modifier.size(88.dp))
+                                            Column(Modifier.weight(1f)) {
+                                                Text(result.source.name, style = MaterialTheme.typography.titleMedium, maxLines = 2)
+                                                Text(if (result.source.mime.startsWith("video/")) "视频压缩结果" else "图片压缩结果",
+                                                    style = MaterialTheme.typography.bodySmall)
+                                            }
+                                        }
                                         if (result.error != null) {
                                             Text("压缩失败：" + result.error, color = MaterialTheme.colorScheme.error)
                                         } else {
@@ -525,23 +617,68 @@ class MainActivity : ComponentActivity() {
                                 pendingReplace = null
                                 lifecycleScope.launch {
                                     busy = true
-                                    status = "正在保存压缩版并替换原文件…"
+                                    var waitingForAuthorization = false
+                                    status = "正在保存压缩版，并申请系统删除原件授权…"
                                     try {
-                                        val replacement = compressor.replaceOriginal(target)
+                                        val outputUri = compressor.saveToGallery(target)
+                                        val savedTarget = target.copy(
+                                            savedUri = outputUri,
+                                            tempFile = null,
+                                            note = "压缩版已保存，等待系统确认删除原件"
+                                        )
                                         results = results.map {
-                                            if (it.id == target.id) {
-                                                it.copy(
-                                                    savedUri = replacement.outputUri,
-                                                    tempFile = null,
-                                                    note = replacement.message
-                                                )
-                                            } else it
+                                            if (it.id == target.id) savedTarget else it
                                         }
-                                        status = replacement.message
+
+                                        if (Build.VERSION.SDK_INT >= 30 &&
+                                            target.source.uri.authority == MediaStore.AUTHORITY
+                                        ) {
+                                            val request = MediaStore.createDeleteRequest(
+                                                contentResolver,
+                                                listOf(target.source.uri)
+                                            )
+                                            pendingSystemDelete = savedTarget
+                                            waitingForAuthorization = true
+                                            status = "压缩版已保存，请在安卓系统弹窗中确认删除原文件。"
+                                            deleteAuthorizationLauncher.launch(
+                                                IntentSenderRequest.Builder(request.intentSender).build()
+                                            )
+                                        } else {
+                                            try {
+                                                val deleted = compressor.deleteOriginal(target.source.uri)
+                                                if (deleted) {
+                                                    val replacementName = compressor.renameReplacement(savedTarget)
+                                                    val message = "替换成功：压缩版已保存为 " + replacementName + "，原文件已删除。"
+                                                    results = results.map {
+                                                        if (it.id == target.id) it.copy(note = message) else it
+                                                    }
+                                                    status = message
+                                                } else {
+                                                    val message = "压缩版已保存，但安卓文件管理器未允许删除原件。原文件仍保留。"
+                                                    results = results.map {
+                                                        if (it.id == target.id) it.copy(note = message) else it
+                                                    }
+                                                    status = message
+                                                }
+                                            } catch (security: android.app.RecoverableSecurityException) {
+                                                pendingSystemDelete = savedTarget
+                                                waitingForAuthorization = true
+                                                status = "压缩版已保存，请在安卓系统弹窗中授权删除原文件。"
+                                                deleteAuthorizationLauncher.launch(
+                                                    IntentSenderRequest.Builder(
+                                                        security.userAction.actionIntent.intentSender
+                                                    ).build()
+                                                )
+                                            }
+                                        }
                                     } catch (t: Throwable) {
-                                        status = "替换失败：" + (t.message ?: "未知错误")
+                                        val message = "替换操作失败：" + (t.message ?: "未知错误")
+                                        results = results.map {
+                                            if (it.id == target.id) it.copy(note = message) else it
+                                        }
+                                        status = message
                                     } finally {
-                                        busy = false
+                                        if (!waitingForAuthorization) busy = false
                                     }
                                 }
                             }) { Text("确认替换") }
@@ -552,6 +689,44 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun MediaThumbnail(
+    media: PickedMedia,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val thumbnail by produceState<Bitmap?>(initialValue = null, key1 = media.uri) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                context.contentResolver.loadThumbnail(media.uri, Size(256, 256), null)
+            }.getOrNull()
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant),
+        contentAlignment = androidx.compose.ui.Alignment.Center
+    ) {
+        val bitmap = thumbnail
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap.asImageBitmap(),
+                contentDescription = media.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Icon(
+                if (media.mime.startsWith("video/")) Icons.Default.VideoLibrary else Icons.Default.Image,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
