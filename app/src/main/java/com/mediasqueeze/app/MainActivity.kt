@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Size
 import androidx.activity.ComponentActivity
@@ -63,6 +64,8 @@ class MainActivity : ComponentActivity() {
                 var scanCoverage by remember { mutableStateOf("尚未扫描") }
                 var pendingReplace by remember { mutableStateOf<CompressionOutcome?>(null) }
                 var pendingSystemDelete by remember { mutableStateOf<CompressionOutcome?>(null) }
+                var pendingBatchSystemDelete by remember { mutableStateOf<List<CompressionOutcome>>(emptyList()) }
+                var pendingBatchSkippedCount by remember { mutableIntStateOf(0) }
                 var processingMedia by remember { mutableStateOf<PickedMedia?>(null) }
 
                 fun hasMediaPermission(permission: String): Boolean =
@@ -124,7 +127,12 @@ class MainActivity : ComponentActivity() {
                                 Intent.FLAG_GRANT_READ_URI_PERMISSION
                             )
                         }
-                        MediaCompressor.describe(this@MainActivity, uri)
+                        val mediaStoreUri = if (Build.VERSION.SDK_INT >= 29 &&
+                            DocumentsContract.isDocumentUri(this@MainActivity, uri)
+                        ) {
+                            runCatching { MediaStore.getMediaUri(this@MainActivity, uri) }.getOrNull()
+                        } else null
+                        MediaCompressor.describe(this@MainActivity, mediaStoreUri ?: uri)
                     }
                     val beforeCount = selected.size
                     selected = (selected + found).distinctBy { it.uri }
@@ -136,9 +144,56 @@ class MainActivity : ComponentActivity() {
                 val deleteAuthorizationLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.StartIntentSenderForResult()
                 ) { activityResult ->
+                    val batchTargets = pendingBatchSystemDelete
+                    pendingBatchSystemDelete = emptyList()
                     val target = pendingSystemDelete
                     pendingSystemDelete = null
-                    if (target != null) {
+
+                    if (batchTargets.isNotEmpty()) {
+                        lifecycleScope.launch {
+                            try {
+                                if (activityResult.resultCode == Activity.RESULT_OK) {
+                                    var renameFailed = 0
+                                    val names = mutableMapOf<String, String>()
+                                    batchTargets.forEach { item ->
+                                        val name = runCatching { compressor.renameReplacement(item) }.getOrNull()
+                                        if (name == null) renameFailed++ else names[item.id] = name
+                                    }
+                                    results = results.map { item ->
+                                        if (batchTargets.any { it.id == item.id }) {
+                                            val name = names[item.id]
+                                            item.copy(
+                                                originalDeleted = true,
+                                                note = if (name != null) {
+                                                    "批量替换完成：原文件已删除，压缩版名称：" + name
+                                                } else {
+                                                    "原文件已批量删除；压缩版已保存，但自动改名失败，当前名称：" + item.outputName
+                                                }
+                                            )
+                                        } else item
+                                    }
+                                    status = "批量替换完成：已删除 " + batchTargets.size + " 个原文件。" +
+                                        if (pendingBatchSkippedCount > 0) {
+                                            "另有 " + pendingBatchSkippedCount + " 个来源不支持批量删除，原文件已保留。"
+                                        } else ""
+                                    if (renameFailed > 0) status += "其中 " + renameFailed + " 个压缩文件未能自动改名。"
+                                } else {
+                                    results = results.map { item ->
+                                        if (batchTargets.any { it.id == item.id }) {
+                                            item.copy(note = "批量替换已取消：压缩版已保存，原文件仍保留。")
+                                        } else item
+                                    }
+                                    status = "你取消了系统授权，" + batchTargets.size + " 个原文件均未删除，压缩版仍已保存。" +
+                                        if (pendingBatchSkippedCount > 0) {
+                                            "另有 " + pendingBatchSkippedCount + " 个文件来源不支持批量删除。"
+                                        } else ""
+                                }
+                                pendingBatchSkippedCount = 0
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    } else if (target != null) {
                         lifecycleScope.launch {
                             try {
                                 val message = if (activityResult.resultCode == Activity.RESULT_OK) {
@@ -148,13 +203,23 @@ class MainActivity : ComponentActivity() {
                                     "压缩版已安全保存，但系统删除授权未通过，原文件仍然保留。"
                                 }
                                 results = results.map {
-                                    if (it.id == target.id) it.copy(note = message) else it
+                                    if (it.id == target.id) it.copy(
+                                        originalDeleted = activityResult.resultCode == Activity.RESULT_OK,
+                                        note = message
+                                    ) else it
                                 }
                                 status = message
                             } catch (t: Throwable) {
-                                val message = "压缩版已保存，但更新替换文件名称失败：" + (t.message ?: "未知错误")
+                                val message = if (activityResult.resultCode == Activity.RESULT_OK) {
+                                    "原文件已删除，但压缩版自动改名失败：" + (t.message ?: "未知错误")
+                                } else {
+                                    "压缩版已保存，原文件未删除。"
+                                }
                                 results = results.map {
-                                    if (it.id == target.id) it.copy(note = message) else it
+                                    if (it.id == target.id) it.copy(
+                                        originalDeleted = activityResult.resultCode == Activity.RESULT_OK,
+                                        note = message
+                                    ) else it
                                 }
                                 status = message
                             } finally {
@@ -190,7 +255,7 @@ class MainActivity : ComponentActivity() {
                     topBar = {
                         TopAppBar(title = {
                             Column {
-                                Text("轻压 Media Squeeze 2.4.0")
+                                Text("轻压 Media Squeeze 2.5.0")
                                 Text("简体中文版 · 本地处理 · 不上传云端", style = MaterialTheme.typography.labelSmall)
                             }
                         })
@@ -511,6 +576,106 @@ class MainActivity : ComponentActivity() {
                                         ) {
                                             Text(if (busy) "批量处理中…" else "一键保存全部成功结果（" + unsavedCount + "）")
                                         }
+                                        Button(
+                                            onClick = {
+                                                val batch = results.filter { it.error == null && !it.originalDeleted }
+                                                lifecycleScope.launch {
+                                                    busy = true
+                                                    var waitingForAuthorization = false
+                                                    var saveFailed = 0
+                                                    val savedTargets = mutableListOf<CompressionOutcome>()
+                                                    try {
+                                                        batch.forEachIndexed { index, result ->
+                                                            status = "正在准备批量替换 " + (index + 1) + "/" + batch.size + "：" + result.source.name
+                                                            try {
+                                                                val savedResult = if (result.savedUri != null) {
+                                                                    result
+                                                                } else {
+                                                                    val uri = compressor.saveToGallery(result)
+                                                                    result.copy(
+                                                                        savedUri = uri,
+                                                                        tempFile = null,
+                                                                        note = "压缩版已保存，等待批量替换原文件"
+                                                                    )
+                                                                }
+                                                                results = results.map {
+                                                                    if (it.id == result.id) savedResult else it
+                                                                }
+                                                                savedTargets.add(savedResult)
+                                                            } catch (t: Throwable) {
+                                                                saveFailed++
+                                                                val message = "批量替换前保存失败：" + (t.message ?: "未知错误")
+                                                                results = results.map {
+                                                                    if (it.id == result.id) it.copy(note = message) else it
+                                                                }
+                                                            }
+                                                        }
+
+                                                        if (Build.VERSION.SDK_INT < 30) {
+                                                            status = "压缩版已保存 " + savedTargets.size + " 个，另有保存失败 " +
+                                                                saveFailed + " 个。当前安卓版本不支持一次性批量删除，请逐项替换原文件。"
+                                                        } else {
+                                                            val deleteTargets = savedTargets.mapNotNull { item ->
+                                                                compressor.mediaStoreUriForDelete(item.source.uri)?.let { item to it }
+                                                            }
+                                                            val deleteIds = deleteTargets.map { it.first.id }.toSet()
+                                                            val unsupported = savedTargets.filter { it.id !in deleteIds }
+                                                            pendingBatchSkippedCount = unsupported.size
+
+                                                            if (unsupported.isNotEmpty()) {
+                                                                results = results.map { current ->
+                                                                    if (unsupported.any { it.id == current.id }) {
+                                                                        current.copy(
+                                                                            note = "压缩版已保存；此来源为只读或非媒体库 URI，安卓不允许纳入批量删除，原文件保留。可从“空间大户扫描”或“文件管理器”重新添加后批量替换。"
+                                                                        )
+                                                                    } else current
+                                                                }
+                                                            }
+
+                                                            if (deleteTargets.isEmpty()) {
+                                                                status = "压缩版已保存 " + savedTargets.size + " 个，但没有可由安卓批量删除的原文件。" +
+                                                                    "相册选择器提供的只读文件会保留原件；请使用“空间大户扫描”或“文件管理器”添加原文件。" +
+                                                                    if (saveFailed > 0) "另有 " + saveFailed + " 个文件保存失败。" else ""
+                                                            } else {
+                                                                val uris = deleteTargets.map { it.second }.distinct()
+                                                                val request = MediaStore.createDeleteRequest(contentResolver, uris)
+                                                                pendingBatchSystemDelete = deleteTargets.map { it.first }
+                                                                waitingForAuthorization = true
+                                                                status = "压缩版已准备 " + savedTargets.size + " 个。即将弹出一次系统授权窗口，确认后批量删除 " +
+                                                                    uris.size + " 个原文件。" +
+                                                                    if (unsupported.isNotEmpty()) "另有 " + unsupported.size + " 个原件暂不支持批量删除，将保留。" else "" +
+                                                                    if (saveFailed > 0) "另有 " + saveFailed + " 个压缩文件保存失败。" else ""
+                                                                try {
+                                                                    deleteAuthorizationLauncher.launch(
+                                                                        IntentSenderRequest.Builder(request.intentSender).build()
+                                                                    )
+                                                                } catch (launchError: Throwable) {
+                                                                    pendingBatchSystemDelete = emptyList()
+                                                                    pendingBatchSkippedCount = 0
+                                                                    waitingForAuthorization = false
+                                                                    throw launchError
+                                                                }
+                                                            }
+                                                        }
+                                                    } catch (t: Throwable) {
+                                                        status = "批量替换发生错误：" + (t.message ?: "未知错误") +
+                                                            "。已保存的压缩版仍保留，未确认授权的原文件不会删除。"
+                                                    } finally {
+                                                        if (!waitingForAuthorization) busy = false
+                                                    }
+                                                }
+                                            },
+                                            enabled = results.any { it.error == null && !it.originalDeleted } && !busy,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            val remaining = results.count { it.error == null && !it.originalDeleted }
+                                            Text(if (busy) "批量处理中…" else "批量替换成功文件（" + remaining + "）")
+                                        }
+                                        Text(
+                                            "批量替换会先保存全部成功结果，再由安卓系统一次确认删除可处理的原件。相册选择器的只读来源可能无法批量删除，软件会保留原件并提示。",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.secondary
+                                        )
                                     }
                                 }
                             }
@@ -549,7 +714,7 @@ class MainActivity : ComponentActivity() {
                                                     }) { Text("打开压缩版") }
                                                     Button(
                                                         onClick = { pendingReplace = result },
-                                                        enabled = !busy && result.note?.contains("原文件已删除") != true
+                                                        enabled = !busy && !result.originalDeleted
                                                     ) { Text("替换原文件") }
                                                 }
                                             } else {
@@ -630,12 +795,11 @@ class MainActivity : ComponentActivity() {
                                             if (it.id == target.id) savedTarget else it
                                         }
 
-                                        if (Build.VERSION.SDK_INT >= 30 &&
-                                            target.source.uri.authority == MediaStore.AUTHORITY
-                                        ) {
+                                        val mediaStoreUri = compressor.mediaStoreUriForDelete(target.source.uri)
+                                        if (Build.VERSION.SDK_INT >= 30 && mediaStoreUri != null) {
                                             val request = MediaStore.createDeleteRequest(
                                                 contentResolver,
-                                                listOf(target.source.uri)
+                                                listOf(mediaStoreUri)
                                             )
                                             pendingSystemDelete = savedTarget
                                             waitingForAuthorization = true
@@ -650,7 +814,10 @@ class MainActivity : ComponentActivity() {
                                                     val replacementName = compressor.renameReplacement(savedTarget)
                                                     val message = "替换成功：压缩版已保存为 " + replacementName + "，原文件已删除。"
                                                     results = results.map {
-                                                        if (it.id == target.id) it.copy(note = message) else it
+                                                        if (it.id == target.id) it.copy(
+                                                            originalDeleted = true,
+                                                            note = message
+                                                        ) else it
                                                     }
                                                     status = message
                                                 } else {
