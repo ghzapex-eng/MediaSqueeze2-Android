@@ -21,12 +21,13 @@ jobs:
           java-version: "17"
       - name: Install Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+          accept-android-sdk-licenses: true
       - name: Install Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
-      - name: Accept Android licenses
-        run: yes | sdkmanager --licenses || true
       - name: Build debug APK
         run: gradle --no-daemon :app:assembleDebug
       - name: Upload APK artifact
