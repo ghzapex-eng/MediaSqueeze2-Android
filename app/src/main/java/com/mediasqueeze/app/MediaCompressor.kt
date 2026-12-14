@@ -102,7 +102,7 @@ class MediaCompressor(private val context: Context) {
         var finalBitmap: Bitmap? = null
         val temp = File(context.cacheDir, "msq_img_" + UUID.randomUUID().toString() + ".tmp")
 
-        try {
+        return try {
             decoded = context.contentResolver.openInputStream(item.uri).use { input ->
                 requireNotNull(input) { "无法重新打开原图片" }
                 BitmapFactory.decodeStream(
@@ -237,12 +237,26 @@ class MediaCompressor(private val context: Context) {
         val temp = File(context.cacheDir, "msq_vid_" + UUID.randomUUID().toString() + ".mp4")
         if (temp.exists()) temp.delete()
 
-        try {
-            val effectList = if (minOf(metadata.width, metadata.height) > maxShortSide) {
-                listOf(Presentation.createForShortSide(maxShortSide))
-            } else {
-                emptyList()
-            }
+        return try {
+            val effectList: List<androidx.media3.common.Effect> =
+                if (minOf(metadata.width, metadata.height) > maxShortSide) {
+                    if (metadata.width >= metadata.height) {
+                        listOf(Presentation.createForHeight(maxShortSide))
+                    } else {
+                        val targetWidth = maxShortSide.coerceAtLeast(2)
+                        val targetHeight = (metadata.height.toDouble() * targetWidth / metadata.width)
+                            .toInt().coerceAtLeast(2)
+                        listOf(
+                            Presentation.createForWidthAndHeight(
+                                targetWidth,
+                                targetHeight,
+                                Presentation.LAYOUT_SCALE_TO_FIT
+                            )
+                        )
+                    }
+                } else {
+                    emptyList()
+                }
             val editedItem = EditedMediaItem.Builder(MediaItem.fromUri(item.uri))
                 .setEffects(Effects(emptyList(), effectList))
                 .build()
